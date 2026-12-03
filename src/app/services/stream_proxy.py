@@ -52,7 +52,7 @@ import aiohttp
 import yarl
 
 from ..utils.utils import socks_error_types
-from .decryptor import DEFAULT_USER_AGENT
+from .decryptor import DEFAULT_USER_AGENT, UPSTREAM_RETRY_AFTER_S
 
 logger = logging.getLogger(__name__)
 
@@ -145,8 +145,10 @@ class ProxyOutcome:
     message: Optional[str] = None
 
     @classmethod
-    def error(cls, status: int, message: str) -> "ProxyOutcome":
-        return cls(status=status, headers={}, body=None, message=message)
+    def error(
+        cls, status: int, message: str, headers: Optional[Dict[str, str]] = None
+    ) -> "ProxyOutcome":
+        return cls(status=status, headers=dict(headers or {}), body=None, message=message)
 
 
 @dataclass(frozen=True)
@@ -664,7 +666,14 @@ class StreamProxyService:
             time.monotonic() - started,
             type(exc).__name__,
         )
-        return ProxyOutcome.error(status, f"{message} ({type(exc).__name__})")
+        # Connect failures / timeouts are connectivity blips (flaky egress
+        # proxy): Retry-After marks them as "temporary" for callers that can
+        # wait (static downloads).  Status codes stay 502/504 -- unchanged.
+        return ProxyOutcome.error(
+            status,
+            f"{message} ({type(exc).__name__})",
+            headers={"Retry-After": str(UPSTREAM_RETRY_AFTER_S)},
+        )
 
     # -- header policy ------------------------------------------------------
 

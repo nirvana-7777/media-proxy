@@ -20,7 +20,7 @@ from .models.schemas import (
     HealthResponse,
 )
 from .services.cache import LRUCache
-from .services.decryptor import DecryptorService
+from .services.decryptor import DecryptorService, UpstreamUnavailable
 from .services.stream_proxy import StreamProxyService
 from .utils.utils import decode_base64_url
 
@@ -178,13 +178,24 @@ async def health_check():
     )
 
 
-def _json_error(status_code: int, message: str) -> Response:
-    """Tiny JSON error document (json.dumps -- never string interpolation)."""
+def _json_error(
+    status_code: int, message: str, headers: Optional[Dict[str, str]] = None
+) -> Response:
+    """Tiny JSON error document (json.dumps -- never string interpolation).
+
+    ``retryable`` mirrors the status contract: 503 = temporary, try again.
+    """
     return Response(
-        content=json.dumps({"error": message}),
+        content=json.dumps({"error": message, "retryable": status_code == 503}),
         status_code=status_code,
         media_type="application/json",
+        headers=headers,
     )
+
+
+def _release_active_task() -> None:
+    if hasattr(app.state, "active_tasks"):
+        app.state.active_tasks = max(0, app.state.active_tasks - 1)
 
 
 def _disconnect_aware_body(body, request: Request):
@@ -369,18 +380,17 @@ async def decrypt_segment_endpoint(encoded_url: str):
 
         if hasattr(app.state, "active_tasks"):
             app.state.active_tasks += 1
-
-        result = await decryptor.decrypt_segment_with_metadata(
-            url=original_url,
-            key=enc_key,
-            kid=kid,
-            proxy=proxy,
-            user_agent=ua,
-            headers=extra_headers,
-        )
-
-        if hasattr(app.state, "active_tasks"):
-            app.state.active_tasks -= 1
+        try:
+            result = await decryptor.decrypt_segment_with_metadata(
+                url=original_url,
+                key=enc_key,
+                kid=kid,
+                proxy=proxy,
+                user_agent=ua,
+                headers=extra_headers,
+            )
+        finally:
+            _release_active_task()
 
         logger.info(f"Successfully processed segment, size: {len(result.data)} bytes")
         if result.kid:
@@ -409,21 +419,17 @@ async def decrypt_segment_endpoint(encoded_url: str):
         return Response(content=result.data, media_type=content_type, headers=response_headers)
 
     except ValueError as e:
-        if hasattr(app.state, "active_tasks"):
-            app.state.active_tasks -= 1
         logger.error(f"Validation error: {str(e)}")
-        return Response(
-            content=f'{{"error": "{str(e)}"}}', status_code=400, media_type="application/json"
-        )
+        return _json_error(400, str(e))
+    except UpstreamUnavailable as err:
+        # Connectivity to the CDN / egress proxy is down *right now*.  The
+        # request is fine; a patient caller (static VOD/recording download)
+        # should retry after Retry-After, an impatient one (live) just fails.
+        logger.warning(f"Upstream unavailable (retryable): {err}")
+        return _json_error(503, f"Upstream unavailable: {err}", {"Retry-After": str(err.retry_after)})
     except Exception as err:
-        if hasattr(app.state, "active_tasks"):
-            app.state.active_tasks -= 1
         logger.error(f"Error: {str(err)}", exc_info=True)
-        return Response(
-            content=f'{{"error": "Processing failed: {str(err)}"}}',
-            status_code=502,
-            media_type="application/json",
-        )
+        return _json_error(502, f"Processing failed: {err}")
 
 
 @app.post("/decrypt/json", response_model=DecryptResponse)
@@ -492,7 +498,10 @@ async def decrypt_json_endpoint(request: DecryptRequest):
             app.state.active_tasks -= 1
         logger.error(f"Decryption failed: {e}")
         return DecryptResponse(
-            success=False, error=str(e), processing_time=time.time() - start_time
+            success=False,
+            error=str(e),
+            retryable=isinstance(e, UpstreamUnavailable),
+            processing_time=time.time() - start_time,
         )
 
 
@@ -641,6 +650,13 @@ async def stream_decrypt(
             headers={"Transfer-Encoding": "chunked", "Content-Type": "video/mp4"},
         )
 
+    except UpstreamUnavailable as e:
+        if hasattr(app.state, "active_tasks"):
+            app.state.active_tasks -= 1
+        logger.warning(f"Stream decryption: upstream unavailable (retryable): {e}")
+        raise HTTPException(
+            status_code=503, detail=str(e), headers={"Retry-After": str(e.retry_after)}
+        )
     except Exception as e:
         if hasattr(app.state, "active_tasks"):
             app.state.active_tasks -= 1

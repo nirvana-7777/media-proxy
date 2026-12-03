@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple, TypedDict
 import aiohttp
 import yarl
 
+from ..utils.utils import socks_error_types
 from .mp4_parser import MP4Parser
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,44 @@ DEFAULT_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+# Seconds the caller should wait before trying again after a transient upstream
+# failure (sent as ``Retry-After``).  Env: UPSTREAM_RETRY_AFTER.
+try:
+    UPSTREAM_RETRY_AFTER_S = max(1, int(os.getenv("UPSTREAM_RETRY_AFTER", "2")))
+except ValueError:
+    UPSTREAM_RETRY_AFTER_S = 2
+
+# HTTP statuses (from the CDN *or* from an HTTP proxy's CONNECT answer, which
+# aiohttp raises as ClientHttpProxyError) that mean "try again later".
+_TRANSIENT_STATUSES = frozenset({408, 425, 429, 502, 503, 504})
+
+
+class UpstreamUnavailable(Exception):
+    """The upstream (CDN or egress proxy such as WARP) is temporarily unreachable.
+
+    Distinct from every other failure (bad MP4, bad key, CDN 403/404 ...): the
+    request itself is fine and the *same* request is expected to succeed once
+    the connectivity is back.  The API layer maps it to ``503 + Retry-After``;
+    callers that can wait (static VOD/recording downloads) retry, callers that
+    cannot (live) simply fail fast as before.
+    """
+
+    def __init__(self, message: str, retry_after: int = UPSTREAM_RETRY_AFTER_S):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def is_transient_network_error(exc: BaseException) -> bool:
+    """True if ``exc`` looks like a connectivity blip rather than a verdict."""
+    if isinstance(exc, aiohttp.ClientResponseError):  # incl. ClientHttpProxyError
+        return exc.status in _TRANSIENT_STATUSES
+    if isinstance(exc, (aiohttp.InvalidURL, aiohttp.ClientSSLError)):
+        return False
+    return isinstance(
+        exc, (aiohttp.ClientError, asyncio.TimeoutError, OSError, *socks_error_types())
+    )
 
 
 # Errors that signal "the pooled keep-alive connection was already dead when we
@@ -291,13 +330,23 @@ class DecryptorService:
 
                 return DownloadResult(data=data, headers=response_headers)
 
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, *socks_error_types()) as e:
             logger.error(f"Network error downloading segment from {url}: {str(e)}")
-            if proxy:
-                raise Exception(f"Failed to download segment via proxy {proxy}: {str(e)}")
-            raise Exception(f"Failed to download segment: {str(e)}")
+            raise self._wrap_network_error(e, proxy) from e
         finally:
             self._release_session(entry)
+
+    @staticmethod
+    def _wrap_network_error(e: BaseException, proxy: Optional[str]) -> Exception:
+        """Keep the "transient vs. verdict" distinction instead of flattening to Exception."""
+        msg = (
+            f"Failed to download segment via proxy {proxy}: {str(e)}"
+            if proxy
+            else f"Failed to download segment: {str(e)}"
+        )
+        if is_transient_network_error(e):
+            return UpstreamUnavailable(msg)
+        return Exception(msg)
 
     async def decrypt_segment(
         self,
@@ -410,11 +459,9 @@ class DecryptorService:
                     pssh_boxes=parser.get_pssh_boxes(),
                 )
 
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, *socks_error_types()) as e:
             logger.error(f"Network error downloading segment from {url}: {str(e)}")
-            if proxy:
-                raise Exception(f"Failed to download segment via proxy {proxy}: {str(e)}")
-            raise Exception(f"Failed to download segment: {str(e)}")
+            raise self._wrap_network_error(e, proxy) from e
         except ValueError as e:
             logger.error(f"Validation error: {str(e)}")
             raise
@@ -608,7 +655,7 @@ class DecryptorService:
                 if e.status in _NO_RETRY_STATUSES:
                     raise  # No retry — server made a decision.
 
-            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError, *socks_error_types()) as e:
                 last_error = e
                 logger.warning(
                     f"Download attempt {attempt_num + 1} ({via}) failed: {type(e).__name__}: {e}"

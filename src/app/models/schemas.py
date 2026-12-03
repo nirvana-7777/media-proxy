@@ -36,6 +36,11 @@ class DecryptResponse(BaseModel):
     success: bool
     data_size: Optional[int] = Field(default=None, description="Size of decrypted data in bytes")
     error: Optional[str] = None
+    retryable: bool = Field(
+        default=False,
+        description="True if the failure is a transient upstream/proxy outage; "
+        "the same request is expected to succeed later",
+    )
     processing_time: float
     samples_processed: Optional[int] = Field(
         default=None, description="Number of samples processed"
