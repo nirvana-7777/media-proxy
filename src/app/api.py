@@ -426,7 +426,9 @@ async def decrypt_segment_endpoint(encoded_url: str):
         # request is fine; a patient caller (static VOD/recording download)
         # should retry after Retry-After, an impatient one (live) just fails.
         logger.warning(f"Upstream unavailable (retryable): {err}")
-        return _json_error(503, f"Upstream unavailable: {err}", {"Retry-After": str(err.retry_after)})
+        return _json_error(
+            503, f"Upstream unavailable: {err}", {"Retry-After": str(err.retry_after)}
+        )
     except Exception as err:
         logger.error(f"Error: {str(err)}", exc_info=True)
         return _json_error(502, f"Processing failed: {err}")
